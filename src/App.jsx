@@ -883,20 +883,24 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
     if (!results) return;
     setProcessing(true);
     const arrayBuffer = await file.arrayBuffer();
+    const year = new Date().getFullYear().toString();
     let count = 0;
     for (const row of results.filter(r => r.status === "matched")) {
       setProgress(`Uploading page ${row.page} → ${row.matchedGuard.name}…`);
       const blob = await extractPageAsPdf(arrayBuffer, row.page);
-      const fileName = `${payPeriod || "paystub"}_p${row.page}.png`;
-      // Ensure Paystubs folder exists
-      const keepPath = `${row.matchedGuard.id}/Paystubs/.keep`;
-      await supabase.storage.from(BUCKET).upload(keepPath, new Blob([""], { type:"text/plain" }), { upsert:true });
-      const filePath = `${row.matchedGuard.id}/Paystubs/${fileName}`;
+      const fileName = `${payPeriod || "paystub"}.png`;
+      // Auto-create: Paystubs/.keep and Paystubs/{year}/.keep
+      const keep1 = `${row.matchedGuard.id}/Paystubs/.keep`;
+      const keep2 = `${row.matchedGuard.id}/Paystubs/${year}/.keep`;
+      await supabase.storage.from(BUCKET).upload(keep1, new Blob([""], { type:"text/plain" }), { upsert:true });
+      await supabase.storage.from(BUCKET).upload(keep2, new Blob([""], { type:"text/plain" }), { upsert:true });
+      // File goes into Paystubs/{year}/
+      const filePath = `${row.matchedGuard.id}/Paystubs/${year}/${fileName}`;
       const { error } = await supabase.storage.from(BUCKET).upload(filePath, blob, { upsert: true });
       if (!error) count++;
     }
-    setProgress(`Done! ${count} paystub${count !== 1 ? "s" : ""} filed.`);
-    addLog("Created", "Documents", `Auto-sorted ${count} paystubs from ${file.name}`);
+    setProgress(`Done! ${count} paystub${count !== 1 ? "s" : ""} filed into Paystubs/${year}/.`);
+    addLog("Created", "Documents", `Auto-sorted ${count} paystubs from ${file.name} → Paystubs/${year}`);
     setProcessing(false);
   }
 
