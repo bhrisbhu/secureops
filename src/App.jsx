@@ -585,9 +585,9 @@ async function extractPageAsPdf(originalArrayBuffer, pageNum) {
 }
 
 function EmployeeDocVault({ guard, isGuest, addLog }) {
-  const [folders, setFolders] = useState([]); // [{ name, path }]
-  const [currentFolder, setCurrentFolder] = useState(null); // folder name or null = root
-  const [files, setFiles] = useState([]); // objects in current folder
+  const [folders, setFolders] = useState([]);
+  const [currentFolder, setCurrentFolder] = useState(null);
+  const [files, setFiles] = useState([]);
   const [loading, setLoading] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -595,6 +595,8 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
   const [uploading, setUploading] = useState(false);
   const [shareLoading, setShareLoading] = useState(false);
   const [toast, setToast] = useState(null);
+  const [selected, setSelected] = useState(new Set()); // selected filenames
+  const [confirmDelete, setConfirmDelete] = useState(null); // null | { names: [...] }
   const fileInputRef = useRef(null);
 
   const basePath = `${guard.id}/`;
@@ -604,41 +606,51 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     setTimeout(() => setToast(null), 3000);
   }
 
-  // List folders at root level for this employee
-  async function loadFolders() {
+  // currentFolder is now the full relative path, e.g. "Paystubs" or "Paystubs/2026"
+  const [subFolders, setSubFolders] = useState([]); // sub-folders inside currentFolder
+  const [folderStack, setFolderStack] = useState([]); // breadcrumb stack
+
+  async function listPath(relativePath) {
     setLoading(true);
-    const { data, error } = await supabase.storage.from(BUCKET).list(guard.id, { limit: 200 });
-    if (error) { showToast("Failed to load folders: " + error.message, T.red); setLoading(false); return; }
-    // Folders appear as items with no extension or as "pseudo-directories"
-    const dirs = (data || []).filter(item => !item.metadata); // folders have no metadata
-    setFolders(dirs.map(d => d.name));
+    const fullPath = relativePath ? `${guard.id}/${relativePath}` : guard.id;
+    const { data, error } = await supabase.storage.from(BUCKET).list(fullPath, { limit: 500 });
+    if (error) { showToast("Failed to load: " + error.message, T.red); setLoading(false); return; }
+    const items = data || [];
+    setSubFolders(items.filter(i => !i.metadata && i.name !== ".keep").map(i => i.name));
+    setFiles(items.filter(i => i.metadata && i.name !== ".keep"));
     setLoading(false);
   }
 
-  // List files inside a folder
-  async function loadFiles(folder) {
-    setLoading(true);
-    const path = `${guard.id}/${folder}`;
-    const { data, error } = await supabase.storage.from(BUCKET).list(path, { limit: 500 });
-    if (error) { showToast("Failed to load files: " + error.message, T.red); setLoading(false); return; }
-    setFiles((data || []).filter(item => item.metadata)); // only real files
-    setLoading(false);
+  function openFolder(name) {
+    const newPath = currentFolder ? `${currentFolder}/${name}` : name;
+    setFolderStack(p => [...p, currentFolder]);
+    setCurrentFolder(newPath);
+    setSelected(new Set());
+    listPath(newPath);
   }
 
-  useEffect(() => { loadFolders(); }, [guard.id]);
-  useEffect(() => { if (currentFolder) loadFiles(currentFolder); }, [currentFolder]);
+  function goBack() {
+    const prev = folderStack[folderStack.length - 1];
+    setFolderStack(p => p.slice(0, -1));
+    setCurrentFolder(prev || null);
+    setSelected(new Set());
+    if (prev === null || prev === undefined) listPath(null);
+    else listPath(prev);
+  }
+
+  useEffect(() => { listPath(null); }, [guard.id]);
 
   async function createFolder() {
     const name = newFolderName.trim();
     if (!name) return;
-    // Supabase storage creates folders by uploading a placeholder file
+    const baseFolderPath = currentFolder ? `${guard.id}/${currentFolder}/${name}` : `${guard.id}/${name}`;
     const placeholder = new Blob([""], { type: "text/plain" });
-    const { error } = await supabase.storage.from(BUCKET).upload(`${guard.id}/${name}/.keep`, placeholder, { upsert: true });
+    const { error } = await supabase.storage.from(BUCKET).upload(`${baseFolderPath}/.keep`, placeholder, { upsert: true });
     if (error) { showToast("Failed to create folder: " + error.message, T.red); return; }
     setNewFolderName(""); setShowNewFolder(false);
     addLog("Created", "Documents", `Created folder "${name}" for ${guard.name}`);
     showToast(`Folder "${name}" created`);
-    loadFolders();
+    listPath(currentFolder || null);
   }
 
   async function uploadFiles(fileList, targetFolder) {
@@ -653,23 +665,45 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     setUploading(false);
     showToast(`${count} file${count !== 1 ? "s" : ""} uploaded`);
     addLog("Created", "Documents", `Uploaded ${count} file(s) to ${guard.name} / ${targetFolder}`);
-    loadFiles(targetFolder);
+    listPath(targetFolder);
   }
 
-  async function deleteFile(fileName) {
-    const path = `${guard.id}/${currentFolder}/${fileName}`;
-    const { error } = await supabase.storage.from(BUCKET).remove([path]);
+  function promptDelete(names) {
+    setConfirmDelete({ names: Array.isArray(names) ? names : [names] });
+  }
+
+  async function confirmDoDelete() {
+    const names = confirmDelete.names;
+    setConfirmDelete(null);
+    const paths = names.map(n => `${guard.id}/${currentFolder}/${n}`);
+    const { error } = await supabase.storage.from(BUCKET).remove(paths);
     if (error) { showToast("Failed to delete: " + error.message, T.red); return; }
-    showToast("File deleted", T.textSub);
-    addLog("Deleted", "Documents", `Deleted ${fileName} from ${guard.name} / ${currentFolder}`);
-    loadFiles(currentFolder);
+    showToast(`${names.length} file${names.length > 1 ? "s" : ""} deleted`);
+    addLog("Deleted", "Documents", `Deleted ${names.length} file(s) from ${guard.name} / ${currentFolder}`);
+    setSelected(new Set());
+    listPath(currentFolder);
   }
 
-  async function downloadFile(fileName) {
+  async function viewFile(fileName) {
+    // Build the full path including any sub-path in currentFolder
     const path = `${guard.id}/${currentFolder}/${fileName}`;
-    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 60);
-    if (error || !data?.signedUrl) { showToast("Failed to get download link", T.red); return; }
+    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 300);
+    if (error || !data?.signedUrl) { showToast("Failed to open file: " + (error?.message || "unknown error"), T.red); return; }
     window.open(data.signedUrl, "_blank");
+  }
+
+  function toggleSelect(name) {
+    setSelected(prev => {
+      const next = new Set(prev);
+      next.has(name) ? next.delete(name) : next.add(name);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    const realFiles = files.filter(f => f.name !== ".keep");
+    if (selected.size === realFiles.length) setSelected(new Set());
+    else setSelected(new Set(realFiles.map(f => f.name)));
   }
 
   async function generateAndEmailPortal() {
@@ -732,12 +766,12 @@ Magic Shield Security Corporation`
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:"12px", flexWrap:"wrap", gap:"8px" }}>
         <div style={{ display:"flex", alignItems:"center", gap:"8px" }}>
           {currentFolder && (
-            <button style={{ ...S.bsm(), fontSize:"11px" }} onClick={() => { setCurrentFolder(null); setFiles([]); }}>
+            <button style={{ ...S.bsm(), fontSize:"11px" }} onClick={goBack}>
               ← Back
             </button>
           )}
           <span style={{ fontSize:"12px", color:T.textSub }}>
-            {currentFolder ? `📁 ${currentFolder}` : "📁 Root"}
+            📁 {currentFolder ? currentFolder.replace(/\//g, " › ") : "Root"}
           </span>
         </div>
         <div style={{ display:"flex", gap:"6px", flexWrap:"wrap" }}>
@@ -799,49 +833,80 @@ Magic Shield Security Corporation`
         )}
         {loading ? (
           <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>Loading…</div>
-        ) : !currentFolder ? (
-          // Root — show folders
-          folders.length === 0 ? (
-            <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>
-              No folders yet.{!isGuest && " Click \"+ New Folder\" to create one (e.g. Paystubs, T4s)."}
-            </div>
-          ) : (
-            <div style={{ display:"flex", flexWrap:"wrap", gap:"10px" }}>
-              {folders.map(folder => (
-                <div key={folder} onClick={() => setCurrentFolder(folder)} style={{ display:"flex", alignItems:"center", gap:"8px", padding:"10px 16px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"8px", cursor:"pointer", fontWeight:"600", fontSize:"12px", color:T.text, transition:"all 0.15s" }}
-                  onMouseEnter={e => e.currentTarget.style.borderColor = T.blue}
-                  onMouseLeave={e => e.currentTarget.style.borderColor = "#e2e8f0"}>
-                  {folderIcon} {folder}
-                </div>
-              ))}
-            </div>
-          )
         ) : (
-          // Inside a folder — show files
           <div>
-            {files.length === 0 ? (
-              <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>
-                No files yet.{!isGuest && " Drag & drop files here or click \"↑ Upload File\"."}
+            {/* Confirm delete dialog */}
+            {confirmDelete && (
+              <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:1000 }}>
+                <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+                  <div style={{ fontSize:"20px", marginBottom:"10px" }}>🗑</div>
+                  <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>Delete {confirmDelete.names.length} file{confirmDelete.names.length > 1 ? "s" : ""}?</div>
+                  <div style={{ fontSize:"12px", color:T.textSub, marginBottom:"20px" }}>This cannot be undone.</div>
+                  <div style={{ display:"flex", gap:"10px", justifyContent:"flex-end" }}>
+                    <button style={{ ...S.bo, fontSize:"12px" }} onClick={() => setConfirmDelete(null)}>Cancel</button>
+                    <button style={{ ...S.bd, fontSize:"12px", padding:"8px 20px" }} onClick={confirmDoDelete}>Delete</button>
+                  </div>
+                </div>
               </div>
-            ) : (
-              <div style={{ display:"flex", flexDirection:"column", gap:"6px" }}>
-                {files.map(file => (
-                  <div key={file.name} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"8px 12px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"7px" }}>
-                    <div style={{ display:"flex", alignItems:"center", gap:"8px", flex:1, minWidth:0 }}>
-                      <span style={{ fontSize:"16px" }}>{fileIcon(file.name)}</span>
-                      <span style={{ fontSize:"12px", fontWeight:"500", color:T.text, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{file.name}</span>
-                      <span style={{ fontSize:"10px", color:T.textMute, flexShrink:0 }}>
-                        {file.metadata?.size ? `${(file.metadata.size / 1024).toFixed(0)} KB` : ""}
-                      </span>
-                    </div>
-                    <div style={{ display:"flex", gap:"6px", flexShrink:0 }}>
-                      <button style={{ ...S.bsm(), fontSize:"10px" }} onClick={() => downloadFile(file.name)}>View</button>
-                      {!isGuest && <button style={{ ...S.bd, fontSize:"10px", padding:"3px 8px" }} onClick={() => deleteFile(file.name)}>✕</button>}
-                    </div>
+            )}
+
+            {/* Sub-folders */}
+            {subFolders.length > 0 && (
+              <div style={{ display:"flex", flexWrap:"wrap", gap:"8px", marginBottom:"10px" }}>
+                {subFolders.map(sf => (
+                  <div key={sf} onClick={() => openFolder(sf)}
+                    style={{ display:"flex", alignItems:"center", gap:"6px", padding:"8px 14px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"8px", cursor:"pointer", fontWeight:"600", fontSize:"12px", color:T.text }}
+                    onMouseEnter={e => e.currentTarget.style.borderColor = T.blue}
+                    onMouseLeave={e => e.currentTarget.style.borderColor = "#e2e8f0"}>
+                    📁 {sf}
                   </div>
                 ))}
               </div>
             )}
+
+            {/* Files */}
+            {(() => {
+              const realFiles = files.filter(f => f.name !== ".keep");
+              return realFiles.length === 0 && subFolders.length === 0 ? (
+                <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>
+                  {currentFolder ? "Empty folder." : "No folders yet."}{!isGuest && (!currentFolder ? " Click \"+ New Folder\" to create one." : " Drag & drop files here or click \"↑ Upload File\".")}
+                </div>
+              ) : realFiles.length > 0 ? (
+                <div>
+                  {!isGuest && (
+                    <div style={{ display:"flex", alignItems:"center", gap:"10px", marginBottom:"8px" }}>
+                      <label style={{ display:"flex", alignItems:"center", gap:"6px", fontSize:"11px", color:T.textSub, cursor:"pointer" }}>
+                        <input type="checkbox" checked={selected.size === realFiles.length && realFiles.length > 0} onChange={toggleSelectAll} />
+                        Select all
+                      </label>
+                      {selected.size > 0 && (
+                        <button style={{ ...S.bd, fontSize:"11px", padding:"3px 12px" }} onClick={() => promptDelete([...selected])}>
+                          🗑 Delete selected ({selected.size})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div style={{ display:"flex", flexDirection:"column", gap:"6px" }}>
+                    {realFiles.map(file => (
+                      <div key={file.name} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"8px 12px", background: selected.has(file.name) ? "#eff6ff" : "#fff", border:`1px solid ${selected.has(file.name) ? T.blue : "#e2e8f0"}`, borderRadius:"7px" }}>
+                        <div style={{ display:"flex", alignItems:"center", gap:"8px", flex:1, minWidth:0 }}>
+                          {!isGuest && <input type="checkbox" checked={selected.has(file.name)} onChange={() => toggleSelect(file.name)} style={{ flexShrink:0 }} />}
+                          <span style={{ fontSize:"16px" }}>{fileIcon(file.name)}</span>
+                          <span style={{ fontSize:"12px", fontWeight:"500", color:T.text, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{file.name}</span>
+                          <span style={{ fontSize:"10px", color:T.textMute, flexShrink:0 }}>
+                            {file.metadata?.size ? `${(file.metadata.size / 1024).toFixed(0)} KB` : ""}
+                          </span>
+                        </div>
+                        <div style={{ display:"flex", gap:"6px", flexShrink:0 }}>
+                          <button style={{ ...S.bsm(), fontSize:"10px" }} onClick={() => viewFile(file.name)}>View</button>
+                          {!isGuest && <button style={{ ...S.bd, fontSize:"10px", padding:"3px 8px" }} onClick={() => promptDelete(file.name)}>✕</button>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null;
+            })()}
             {!isGuest && (
               <div style={{ textAlign:"center", color:T.textMute, fontSize:"11px", marginTop:"10px" }}>
                 ↑ Drop files anywhere in this area to upload
@@ -892,30 +957,51 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
     if (!results) return;
     setProcessing(true);
     const arrayBuffer = await file.arrayBuffer();
-    const year = new Date().getFullYear().toString();
+    const label = (payPeriod || "paystub").trim();
+    const uploadedPaths = []; // track for undo
     let count = 0;
     for (const row of results.filter(r => r.status === "matched")) {
       setProgress(`Uploading page ${row.page} → ${row.matchedGuard.name}…`);
       const blob = await extractPageAsPdf(arrayBuffer, row.page);
-      const fileName = `${payPeriod || "paystub"}.png`;
-      // Auto-create: Paystubs/.keep and Paystubs/{year}/.keep
-      const keep1 = `${row.matchedGuard.id}/Paystubs/.keep`;
-      const keep2 = `${row.matchedGuard.id}/Paystubs/${year}/.keep`;
-      await supabase.storage.from(BUCKET).upload(keep1, new Blob([""], { type:"text/plain" }), { upsert:true });
-      await supabase.storage.from(BUCKET).upload(keep2, new Blob([""], { type:"text/plain" }), { upsert:true });
-      // File goes into Paystubs/{year}/
-      const filePath = `${row.matchedGuard.id}/Paystubs/${year}/${fileName}`;
+      // Ensure Paystubs folder exists
+      await supabase.storage.from(BUCKET).upload(
+        `${row.matchedGuard.id}/Paystubs/.keep`,
+        new Blob([""], { type:"text/plain" }),
+        { upsert:true }
+      );
+      // File named after pay period label, straight into Paystubs/
+      const filePath = `${row.matchedGuard.id}/Paystubs/${label}.png`;
       const { error } = await supabase.storage.from(BUCKET).upload(filePath, blob, { upsert: true });
-      if (!error) count++;
+      if (!error) { count++; uploadedPaths.push(filePath); }
     }
-    setProgress(`Done! ${count} paystub${count !== 1 ? "s" : ""} filed into Paystubs/${year}/.`);
-    addLog("Created", "Documents", `Auto-sorted ${count} paystubs from ${file.name} → Paystubs/${year}`);
+    addLog("Created", "Documents", `Auto-sorted ${count} paystubs from ${file.name} → Paystubs/`);
     setProcessing(false);
+    setResults(null);
+    setUploadFile(null);
+    setManualMatches({});
+    setProgress("");
+    setLastUploadedPaths(uploadedPaths); // store for undo
+    setSortToast(`✓ Done! ${count} paystub${count !== 1 ? "s" : ""} filed into each employee's Paystubs folder.`);
+    // Don't auto-dismiss — keep until user dismisses or undoes
   }
 
   const [uploadFile, setUploadFile] = useState(null);
   const [payPeriod, setPayPeriod] = useState("");
-  const [manualMatches, setManualMatches] = useState({}); // page -> guardId
+  const [manualMatches, setManualMatches] = useState({});
+  const [sortToast, setSortToast] = useState(null);
+  const [lastUploadedPaths, setLastUploadedPaths] = useState([]);
+
+  async function undoUpload() {
+    if (!lastUploadedPaths.length) return;
+    const { error } = await supabase.storage.from(BUCKET).remove(lastUploadedPaths);
+    if (!error) {
+      addLog("Deleted", "Documents", `Undid paystub upload — removed ${lastUploadedPaths.length} file(s)`);
+      setLastUploadedPaths([]);
+      setSortToast(null);
+    } else {
+      setSortToast("⚠ Undo failed: " + error.message);
+    }
+  }
 
   function assignManual(page, guardId) {
     const guard = guards.find(g => g.id === guardId) || null;
@@ -941,6 +1027,22 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
 
   return (
     <div style={S.card}>
+      {/* Big success toast */}
+      {sortToast && (
+        <div style={{ position:"fixed", bottom:"32px", right:"32px", background: sortToast.startsWith("⚠") ? T.red : T.green, color:"#fff", padding:"18px 28px", borderRadius:"14px", fontSize:"15px", fontWeight:"700", boxShadow:"0 8px 32px rgba(0,0,0,0.18)", zIndex:1000, maxWidth:"420px", lineHeight:"1.5", display:"flex", alignItems:"center", gap:"16px" }}>
+          <span>{sortToast}</span>
+          <div style={{ display:"flex", gap:"8px", flexShrink:0 }}>
+            {lastUploadedPaths.length > 0 && (
+              <button onClick={undoUpload} style={{ background:"rgba(255,255,255,0.25)", border:"1.5px solid rgba(255,255,255,0.6)", color:"#fff", padding:"6px 14px", borderRadius:"8px", fontWeight:"700", fontSize:"13px", cursor:"pointer" }}>
+                ↩ Undo
+              </button>
+            )}
+            <button onClick={() => setSortToast(null)} style={{ background:"rgba(255,255,255,0.15)", border:"1.5px solid rgba(255,255,255,0.4)", color:"#fff", padding:"6px 10px", borderRadius:"8px", fontWeight:"700", fontSize:"13px", cursor:"pointer" }}>
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
       <div style={S.ct}>📤 Payroll PDF Auto-Sort</div>
       <div style={{ fontSize:"12px", color:T.textMute, marginBottom:"14px" }}>
         Drop your combined payroll PDF here. It will be split by employee and filed into each employee's <strong>Paystubs</strong> folder automatically.
@@ -962,7 +1064,7 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
         <input ref={fileInputRef} type="file" accept=".pdf" style={{ display:"none" }} onChange={e => handleFile(e.target.files[0])} />
       </div>
 
-      {progress && !processing && <div style={{ fontSize:"12px", color:T.blue, fontWeight:"600", marginBottom:"10px" }}>ℹ {progress}</div>}
+      {progress && !processing && results && <div style={{ fontSize:"12px", color:T.blue, fontWeight:"600", marginBottom:"10px" }}>ℹ {progress}</div>}
 
       {/* Results table */}
       {results && (
