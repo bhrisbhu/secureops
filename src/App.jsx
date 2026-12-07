@@ -593,7 +593,6 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [shareUrl, setShareUrl] = useState(null);
   const [shareLoading, setShareLoading] = useState(false);
   const [toast, setToast] = useState(null);
   const fileInputRef = useRef(null);
@@ -673,20 +672,35 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     window.open(data.signedUrl, "_blank");
   }
 
-  async function generateShareLink() {
+  async function generateAndEmailPortal() {
+    if (!guard.email) { showToast("No email on file for this employee — add one in their profile first.", T.red); return; }
     setShareLoading(true);
-    // Create a signed URL for the entire employee folder listing — we use a 1-year token
-    // We store the token in so_store keyed by guardId
-    const token = uid() + uid() + uid(); // random 21-char token
+    const token = uid() + uid() + uid();
     const existing = await load(`share_${guard.id}`);
     const tokenToUse = existing?.token || token;
     if (!existing?.token) {
       await save(`share_${guard.id}`, { token: tokenToUse, guardId: guard.id, guardName: guard.name, createdAt: new Date().toISOString() });
     }
     const url = `${window.location.origin}${window.location.pathname}#portal/${tokenToUse}`;
-    setShareUrl(url);
+    const firstName = guard.name.split(" ")[0];
+    const subject = encodeURIComponent("Your Paystub Portal – Magic Shield Security");
+    const body = encodeURIComponent(
+`Hello ${firstName},
+
+Please save this link to view your current and future paystubs:
+
+${url}
+
+You can open this link on any device at any time to access your documents. No login is required.
+
+If you have any questions, please don't hesitate to reach out.
+
+Best regards,
+Magic Shield Security Corporation`
+    );
     setShareLoading(false);
-    addLog("Created", "Documents", `Generated shareable portal link for ${guard.name}`);
+    addLog("Created", "Documents", `Sent portal link to ${guard.name} (${guard.email})`);
+    window.open(`mailto:${guard.email}?subject=${subject}&body=${body}`, "_blank");
   }
 
   function handleDrop(e) {
@@ -737,8 +751,8 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
               ↑ Upload File
             </button>
           )}
-          <button style={{ ...S.bsm("#8b5cf6"), fontSize:"11px" }} onClick={generateShareLink} disabled={shareLoading}>
-            {shareLoading ? "…" : "🔗 Share Portal"}
+          <button style={{ ...S.bsm("#8b5cf6"), fontSize:"11px" }} onClick={generateAndEmailPortal} disabled={shareLoading}>
+            {shareLoading ? "…" : "✉ Email Portal Link"}
           </button>
         </div>
         <input ref={fileInputRef} type="file" multiple style={{ display:"none" }} onChange={e => uploadFiles(e.target.files, currentFolder)} />
@@ -760,15 +774,10 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
         </div>
       )}
 
-      {/* Share URL */}
-      {shareUrl && (
-        <div style={{ background:"#f0fdf4", border:"1px solid #bbf7d0", borderRadius:"8px", padding:"10px 14px", marginBottom:"12px", fontSize:"11px" }}>
-          <div style={{ fontWeight:"700", color:T.green, marginBottom:"4px" }}>🔗 Shareable employee portal link:</div>
-          <div style={{ display:"flex", gap:"8px", alignItems:"center" }}>
-            <input readOnly value={shareUrl} style={{ ...S.inp, flex:1, fontSize:"11px", background:"#fff" }} onFocus={e => e.target.select()} />
-            <button style={{ ...S.bsm(T.green), fontSize:"11px", whiteSpace:"nowrap" }} onClick={() => { navigator.clipboard.writeText(shareUrl); showToast("Link copied!"); }}>Copy</button>
-          </div>
-          <div style={{ color:T.textMute, marginTop:"4px" }}>This link lets {guard.name} view only their own files. Send it to them directly.</div>
+      {/* Email hint — shown if no email on file */}
+      {!guard.email && (
+        <div style={{ background:"#fef9ec", border:"1px solid #fde68a", borderRadius:"8px", padding:"8px 12px", marginBottom:"10px", fontSize:"11px", color:"#92400e" }}>
+          ⚠ No email address on file for {guard.name}. Add one in their employee profile to use the email portal feature.
         </div>
       )}
 
@@ -906,6 +915,18 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
 
   const [uploadFile, setUploadFile] = useState(null);
   const [payPeriod, setPayPeriod] = useState("");
+  const [manualMatches, setManualMatches] = useState({}); // page -> guardId
+
+  function assignManual(page, guardId) {
+    const guard = guards.find(g => g.id === guardId) || null;
+    setManualMatches(p => ({ ...p, [page]: guardId }));
+    setResults(prev => prev.map(r => r.page !== page ? r : {
+      ...r,
+      matchedGuard: guard,
+      status: guard ? "matched" : "unmatched",
+      manuallyMatched: !!guard
+    }));
+  }
 
   async function handleFile(file) {
     if (!file || !file.name.toLowerCase().endsWith(".pdf")) {
@@ -960,13 +981,29 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
             <thead><tr>{["Page","Name on Paystub","Matched Employee","Status"].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
             <tbody>
               {results.map(r => (
-                <tr key={r.page} style={{ background: r.status==="matched" ? "#f0fdf4" : "#fef2f2" }}>
+                <tr key={r.page} style={{ background: r.status==="matched" ? (r.manuallyMatched ? "#f0f9ff" : "#f0fdf4") : "#fef2f2" }}>
                   <td style={S.td}>{r.page}</td>
                   <td style={S.td}><strong>{r.name}</strong></td>
-                  <td style={S.td}>{r.matchedGuard ? <span style={{ color:T.green, fontWeight:"600" }}>{r.matchedGuard.name}</span> : <span style={{ color:T.red }}>No match found</span>}</td>
                   <td style={S.td}>
-                    <span style={S.pill(r.status==="matched"?"#10b981":"#ef4444")}>
-                      {r.status==="matched" ? "✓ Matched" : "⚠ Unmatched"}
+                    {r.matchedGuard
+                      ? <span style={{ color: r.manuallyMatched ? T.blue : T.green, fontWeight:"600" }}>
+                          {r.matchedGuard.name}{r.manuallyMatched ? " ✎" : ""}
+                        </span>
+                      : <select
+                          style={{ ...S.inp, fontSize:"11px", padding:"4px 8px" }}
+                          value={manualMatches[r.page] || ""}
+                          onChange={e => assignManual(r.page, e.target.value)}
+                        >
+                          <option value="">— Select employee —</option>
+                          {guards.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(g =>
+                            <option key={g.id} value={g.id}>{g.name}</option>
+                          )}
+                        </select>
+                    }
+                  </td>
+                  <td style={S.td}>
+                    <span style={S.pill(r.status==="matched" ? (r.manuallyMatched ? T.blue : "#10b981") : "#ef4444")}>
+                      {r.status==="matched" ? (r.manuallyMatched ? "✎ Manual" : "✓ Matched") : "⚠ Unmatched"}
                     </span>
                   </td>
                 </tr>
@@ -975,7 +1012,7 @@ function PayrollSplitter({ guards, addLog, isGuest }) {
           </table>
           {results.some(r => r.status==="unmatched") && (
             <div style={{ marginTop:"10px", fontSize:"11px", color:T.red }}>
-              ⚠ Unmatched pages: check that the employee name in the PDF matches the name in your Employee Roster exactly, then re-process.
+              ⚠ Unmatched rows: use the dropdown to manually assign the correct employee, then click Upload.
             </div>
           )}
         </div>
@@ -1385,6 +1422,14 @@ function Locations({ locs, setLocs, addLog, isGuest, settings={} }) {
                         <button style={S.bs} onClick={()=>addRate(l.id)}>Add Rate</button>
                       </div>
                     </div>}
+                  </div>
+
+                  {/* ── Client Documents ── */}
+                  <div style={{ marginTop:"14px", background:"#f8faff", borderRadius:"7px", padding:"12px" }}>
+                    <div style={{ fontSize:"10px", fontWeight:"700", color:"#475569", textTransform:"uppercase", letterSpacing:"0.5px", marginBottom:"6px" }}>
+                      📁 Client Documents
+                    </div>
+                    <EmployeeDocVault guard={{ id: `loc_${l.id}`, name: l.name||l.client||"Client" }} isGuest={isGuest} addLog={addLog} />
                   </div>
 
                   {/* ── Client Notes ── */}
