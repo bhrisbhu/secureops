@@ -673,8 +673,21 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
   }
 
   async function confirmDoDelete() {
-    const names = confirmDelete.names;
+    const { names, folderName } = confirmDelete;
     setConfirmDelete(null);
+
+    if (folderName) {
+      // Delete entire subfolder: list all files inside first, then remove them
+      const folderPath = currentFolder ? `${guard.id}/${currentFolder}/${folderName}` : `${guard.id}/${folderName}`;
+      const { data: items } = await supabase.storage.from(BUCKET).list(folderPath, { limit: 200 });
+      const allPaths = (items || []).map(i => `${folderPath}/${i.name}`);
+      if (allPaths.length > 0) await supabase.storage.from(BUCKET).remove(allPaths);
+      addLog("Deleted", "Documents", `Deleted folder "${folderName}" and ${allPaths.length} file(s) from ${guard.name}`);
+      showToast(`Folder "${folderName}" deleted`);
+      listPath(currentFolder);
+      return;
+    }
+
     const paths = names.map(n => `${guard.id}/${currentFolder}/${n}`);
     const { error } = await supabase.storage.from(BUCKET).remove(paths);
     if (error) { showToast("Failed to delete: " + error.message, T.red); return; }
@@ -734,7 +747,7 @@ Magic Shield Security Corporation`
     );
     setShareLoading(false);
     addLog("Created", "Documents", `Sent portal link to ${guard.name} (${guard.email})`);
-    window.open(`mailto:${guard.email}?subject=${subject}&body=${body}`, "_blank");
+    window.open(`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(guard.email)}&su=${subject}&body=${body}`, "_blank");
   }
 
   function handleDrop(e) {
@@ -840,7 +853,11 @@ Magic Shield Security Corporation`
               <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:1000 }}>
                 <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
                   <div style={{ fontSize:"20px", marginBottom:"10px" }}>🗑</div>
-                  <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>Delete {confirmDelete.names.length} file{confirmDelete.names.length > 1 ? "s" : ""}?</div>
+                  <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>
+                    {confirmDelete.folderName
+                      ? `Delete folder "${confirmDelete.folderName}" and all its contents?`
+                      : `Delete ${confirmDelete.names.length} file${confirmDelete.names.length > 1 ? "s" : ""}?`}
+                  </div>
                   <div style={{ fontSize:"12px", color:T.textSub, marginBottom:"20px" }}>This cannot be undone.</div>
                   <div style={{ display:"flex", gap:"10px", justifyContent:"flex-end" }}>
                     <button style={{ ...S.bo, fontSize:"12px" }} onClick={() => setConfirmDelete(null)}>Cancel</button>
@@ -854,11 +871,23 @@ Magic Shield Security Corporation`
             {subFolders.length > 0 && (
               <div style={{ display:"flex", flexWrap:"wrap", gap:"8px", marginBottom:"10px" }}>
                 {subFolders.map(sf => (
-                  <div key={sf} onClick={() => openFolder(sf)}
-                    style={{ display:"flex", alignItems:"center", gap:"6px", padding:"8px 14px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"8px", cursor:"pointer", fontWeight:"600", fontSize:"12px", color:T.text }}
+                  <div key={sf}
+                    style={{ display:"flex", alignItems:"center", gap:"0", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"8px", overflow:"hidden", fontWeight:"600", fontSize:"12px", color:T.text }}
                     onMouseEnter={e => e.currentTarget.style.borderColor = T.blue}
                     onMouseLeave={e => e.currentTarget.style.borderColor = "#e2e8f0"}>
-                    📁 {sf}
+                    <div onClick={() => openFolder(sf)} style={{ display:"flex", alignItems:"center", gap:"6px", padding:"8px 12px", cursor:"pointer", flex:1 }}>
+                      📁 {sf}
+                    </div>
+                    {!isGuest && (
+                      <button
+                        onClick={e => { e.stopPropagation(); setConfirmDelete({ names: [], folderName: sf }); }}
+                        title="Delete folder"
+                        style={{ background:"transparent", border:"none", borderLeft:"1px solid #e2e8f0", padding:"8px 10px", cursor:"pointer", color:"#ef4444", fontSize:"12px", lineHeight:1 }}
+                        onMouseEnter={e => e.currentTarget.style.background = "#fef2f2"}
+                        onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                        ✕
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
