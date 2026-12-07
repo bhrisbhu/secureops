@@ -727,14 +727,14 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     const tokenToUse = existing?.token || token;
     if (!existing?.token) {
       await save(`share_${guard.id}`, { token: tokenToUse, guardId: guard.id, guardName: guard.name, createdAt: new Date().toISOString() });
-      // Also write a public portal manifest in Storage so unauthenticated portal links can resolve
-      const manifest = JSON.stringify({ guardId: guard.id, guardName: guard.name });
-      await supabase.storage.from(BUCKET).upload(
-        `_portals/${tokenToUse}.json`,
-        new Blob([manifest], { type: "application/json" }),
-        { upsert: true }
-      );
     }
+    // Always write the manifest file (upsert) so the portal link works even if manifest was missing
+    const manifest = JSON.stringify({ guardId: guard.id, guardName: guard.name });
+    await supabase.storage.from(BUCKET).upload(
+      `_portals/${tokenToUse}.json`,
+      new Blob([manifest], { type: "application/json" }),
+      { upsert: true }
+    );
     const url = `${window.location.origin}${window.location.pathname}#portal/${tokenToUse}`;
     const firstName = guard.name.split(" ")[0];
     const subject = encodeURIComponent("Your Paystub Portal – Magic Shield Security");
