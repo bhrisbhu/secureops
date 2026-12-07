@@ -503,10 +503,488 @@ function MassWageUpdate({ guards, setGuards, ask }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // EMPLOYEES
 // ═══════════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════════
+// EMPLOYEE DOCUMENT VAULT
+// ═══════════════════════════════════════════════════════════════════════════════
+const BUCKET = "employee-docs";
+
+// Fuzzy name match — normalises to uppercase, strips extra spaces
+function fuzzyMatchName(pdfName, guardName) {
+  const norm = s => s.toUpperCase().replace(/\s+/g, " ").trim();
+  const a = norm(pdfName), b = norm(guardName);
+  if (a === b) return true;
+  // also try last-first vs first-last
+  const parts = b.split(" ");
+  if (parts.length >= 2) {
+    const flipped = parts.slice(1).join(" ") + " " + parts[0];
+    if (a === norm(flipped)) return true;
+  }
+  return false;
+}
+
+// Extract employee name from first text lines of a paystub page image
+// We use a canvas approach: render PDF page → read top-centre text block
+// Since we can't run pdfjs server-side, we do it in-browser via pdf.js CDN
+async function loadPdfJs() {
+  if (window.pdfjsLib) return window.pdfjsLib;
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+    s.onload = () => {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+      resolve(window.pdfjsLib);
+    };
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+async function extractNamesFromPdf(file) {
+  const pdfjsLib = await loadPdfJs();
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  const results = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    // Collect all text items sorted by Y position (top first)
+    const items = content.items
+      .filter(it => it.str.trim())
+      .sort((a, b) => b.transform[5] - a.transform[5]);
+    // The employee name appears as a large capitalised block near the top
+    // Skip company name lines (MAGIC SHIELD / address), find first ALL-CAPS name
+    let name = null;
+    for (const it of items) {
+      const t = it.str.trim();
+      // Skip company name and short strings
+      if (t.length < 3) continue;
+      if (t.includes("MAGIC SHIELD") || t.includes("TANBARK") || t.includes("NORTH YORK")) continue;
+      // Employee name is typically ALL CAPS letters only
+      if (/^[A-Z][A-Z\s\-']+$/.test(t) && t.length > 3) { name = t; break; }
+    }
+    results.push({ page: i, name: name || `Page ${i}` });
+  }
+  return { pdf, numPages: pdf.numPages, pageNames: results };
+}
+
+async function extractPageAsPdf(originalArrayBuffer, pageNum) {
+  // We can't easily split PDFs in-browser without a library
+  // So we store the whole PDF but tagged by page — OR we use a simple approach:
+  // just re-upload the whole file per page as a blob extracted via canvas→PDF
+  // For now: upload individual page as a canvas-rendered image blob (PNG)
+  const pdfjsLib = await loadPdfJs();
+  const pdf = await pdfjsLib.getDocument({ data: originalArrayBuffer.slice(0) }).promise;
+  const page = await pdf.getPage(pageNum);
+  const viewport = page.getViewport({ scale: 1.5 });
+  const canvas = document.createElement("canvas");
+  canvas.width = viewport.width; canvas.height = viewport.height;
+  const ctx = canvas.getContext("2d");
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  return new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+}
+
+function EmployeeDocVault({ guard, isGuest, addLog }) {
+  const [folders, setFolders] = useState([]); // [{ name, path }]
+  const [currentFolder, setCurrentFolder] = useState(null); // folder name or null = root
+  const [files, setFiles] = useState([]); // objects in current folder
+  const [loading, setLoading] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [showNewFolder, setShowNewFolder] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [shareUrl, setShareUrl] = useState(null);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [toast, setToast] = useState(null);
+  const fileInputRef = useRef(null);
+
+  const basePath = `${guard.id}/`;
+
+  function showToast(msg, color = T.green) {
+    setToast({ msg, color });
+    setTimeout(() => setToast(null), 3000);
+  }
+
+  // List folders at root level for this employee
+  async function loadFolders() {
+    setLoading(true);
+    const { data, error } = await supabase.storage.from(BUCKET).list(guard.id, { limit: 200 });
+    if (error) { showToast("Failed to load folders: " + error.message, T.red); setLoading(false); return; }
+    // Folders appear as items with no extension or as "pseudo-directories"
+    const dirs = (data || []).filter(item => !item.metadata); // folders have no metadata
+    setFolders(dirs.map(d => d.name));
+    setLoading(false);
+  }
+
+  // List files inside a folder
+  async function loadFiles(folder) {
+    setLoading(true);
+    const path = `${guard.id}/${folder}`;
+    const { data, error } = await supabase.storage.from(BUCKET).list(path, { limit: 500 });
+    if (error) { showToast("Failed to load files: " + error.message, T.red); setLoading(false); return; }
+    setFiles((data || []).filter(item => item.metadata)); // only real files
+    setLoading(false);
+  }
+
+  useEffect(() => { loadFolders(); }, [guard.id]);
+  useEffect(() => { if (currentFolder) loadFiles(currentFolder); }, [currentFolder]);
+
+  async function createFolder() {
+    const name = newFolderName.trim();
+    if (!name) return;
+    // Supabase storage creates folders by uploading a placeholder file
+    const placeholder = new Blob([""], { type: "text/plain" });
+    const { error } = await supabase.storage.from(BUCKET).upload(`${guard.id}/${name}/.keep`, placeholder, { upsert: true });
+    if (error) { showToast("Failed to create folder: " + error.message, T.red); return; }
+    setNewFolderName(""); setShowNewFolder(false);
+    addLog("Created", "Documents", `Created folder "${name}" for ${guard.name}`);
+    showToast(`Folder "${name}" created`);
+    loadFolders();
+  }
+
+  async function uploadFiles(fileList, targetFolder) {
+    if (!targetFolder) { showToast("Please open a folder first, then drop files into it.", T.red); return; }
+    setUploading(true);
+    let count = 0;
+    for (const file of Array.from(fileList)) {
+      const path = `${guard.id}/${targetFolder}/${file.name}`;
+      const { error } = await supabase.storage.from(BUCKET).upload(path, file, { upsert: true });
+      if (!error) count++;
+    }
+    setUploading(false);
+    showToast(`${count} file${count !== 1 ? "s" : ""} uploaded`);
+    addLog("Created", "Documents", `Uploaded ${count} file(s) to ${guard.name} / ${targetFolder}`);
+    loadFiles(targetFolder);
+  }
+
+  async function deleteFile(fileName) {
+    const path = `${guard.id}/${currentFolder}/${fileName}`;
+    const { error } = await supabase.storage.from(BUCKET).remove([path]);
+    if (error) { showToast("Failed to delete: " + error.message, T.red); return; }
+    showToast("File deleted", T.textSub);
+    addLog("Deleted", "Documents", `Deleted ${fileName} from ${guard.name} / ${currentFolder}`);
+    loadFiles(currentFolder);
+  }
+
+  async function downloadFile(fileName) {
+    const path = `${guard.id}/${currentFolder}/${fileName}`;
+    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 60);
+    if (error || !data?.signedUrl) { showToast("Failed to get download link", T.red); return; }
+    window.open(data.signedUrl, "_blank");
+  }
+
+  async function generateShareLink() {
+    setShareLoading(true);
+    // Create a signed URL for the entire employee folder listing — we use a 1-year token
+    // We store the token in so_store keyed by guardId
+    const token = uid() + uid() + uid(); // random 21-char token
+    const existing = await load(`share_${guard.id}`);
+    const tokenToUse = existing?.token || token;
+    if (!existing?.token) {
+      await save(`share_${guard.id}`, { token: tokenToUse, guardId: guard.id, guardName: guard.name, createdAt: new Date().toISOString() });
+    }
+    const url = `${window.location.origin}${window.location.pathname}#portal/${tokenToUse}`;
+    setShareUrl(url);
+    setShareLoading(false);
+    addLog("Created", "Documents", `Generated shareable portal link for ${guard.name}`);
+  }
+
+  function handleDrop(e) {
+    e.preventDefault(); setDragOver(false);
+    if (isGuest) return;
+    const items = e.dataTransfer.files;
+    if (items.length) uploadFiles(items, currentFolder);
+  }
+
+  const folderIcon = "📁";
+  const fileIcon = (name) => {
+    const ext = name.split(".").pop().toLowerCase();
+    if (ext === "pdf") return "📄";
+    if (["png","jpg","jpeg","gif","webp"].includes(ext)) return "🖼";
+    if (["doc","docx"].includes(ext)) return "📝";
+    if (["xls","xlsx"].includes(ext)) return "📊";
+    return "📎";
+  };
+
+  return (
+    <div style={{ marginTop:"16px" }}>
+      {toast && (
+        <div style={{ position:"fixed", bottom:"28px", right:"28px", background:toast.color, color:"#fff", padding:"12px 20px", borderRadius:"10px", fontSize:"13px", fontWeight:"600", boxShadow:"0 4px 20px rgba(0,0,0,0.15)", zIndex:999 }}>
+          {toast.msg}
+        </div>
+      )}
+
+      {/* Header row */}
+      <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:"12px", flexWrap:"wrap", gap:"8px" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:"8px" }}>
+          {currentFolder && (
+            <button style={{ ...S.bsm(), fontSize:"11px" }} onClick={() => { setCurrentFolder(null); setFiles([]); }}>
+              ← Back
+            </button>
+          )}
+          <span style={{ fontSize:"12px", color:T.textSub }}>
+            {currentFolder ? `📁 ${currentFolder}` : "📁 Root"}
+          </span>
+        </div>
+        <div style={{ display:"flex", gap:"6px", flexWrap:"wrap" }}>
+          {!isGuest && !currentFolder && (
+            <button style={{ ...S.bsm(T.blue), fontSize:"11px" }} onClick={() => setShowNewFolder(p => !p)}>
+              + New Folder
+            </button>
+          )}
+          {!isGuest && currentFolder && (
+            <button style={{ ...S.bsm(T.blue), fontSize:"11px" }} onClick={() => fileInputRef.current?.click()}>
+              ↑ Upload File
+            </button>
+          )}
+          <button style={{ ...S.bsm("#8b5cf6"), fontSize:"11px" }} onClick={generateShareLink} disabled={shareLoading}>
+            {shareLoading ? "…" : "🔗 Share Portal"}
+          </button>
+        </div>
+        <input ref={fileInputRef} type="file" multiple style={{ display:"none" }} onChange={e => uploadFiles(e.target.files, currentFolder)} />
+      </div>
+
+      {/* New folder input */}
+      {showNewFolder && (
+        <div style={{ display:"flex", gap:"8px", marginBottom:"10px" }}>
+          <input
+            style={{ ...S.inp, flex:1 }}
+            placeholder="Folder name (e.g. Paystubs, T4s)"
+            value={newFolderName}
+            onChange={e => setNewFolderName(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && createFolder()}
+            autoFocus
+          />
+          <button style={{ ...S.bs, fontSize:"12px" }} onClick={createFolder}>Create</button>
+          <button style={{ ...S.bd, fontSize:"12px" }} onClick={() => setShowNewFolder(false)}>Cancel</button>
+        </div>
+      )}
+
+      {/* Share URL */}
+      {shareUrl && (
+        <div style={{ background:"#f0fdf4", border:"1px solid #bbf7d0", borderRadius:"8px", padding:"10px 14px", marginBottom:"12px", fontSize:"11px" }}>
+          <div style={{ fontWeight:"700", color:T.green, marginBottom:"4px" }}>🔗 Shareable employee portal link:</div>
+          <div style={{ display:"flex", gap:"8px", alignItems:"center" }}>
+            <input readOnly value={shareUrl} style={{ ...S.inp, flex:1, fontSize:"11px", background:"#fff" }} onFocus={e => e.target.select()} />
+            <button style={{ ...S.bsm(T.green), fontSize:"11px", whiteSpace:"nowrap" }} onClick={() => { navigator.clipboard.writeText(shareUrl); showToast("Link copied!"); }}>Copy</button>
+          </div>
+          <div style={{ color:T.textMute, marginTop:"4px" }}>This link lets {guard.name} view only their own files. Send it to them directly.</div>
+        </div>
+      )}
+
+      {/* Drop zone / file browser */}
+      <div
+        onDrop={handleDrop}
+        onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+        onDragLeave={() => setDragOver(false)}
+        style={{
+          minHeight:"120px", border:`2px dashed ${dragOver ? T.blue : "#cbd5e1"}`,
+          borderRadius:"10px", padding:"12px", background: dragOver ? "#eff6ff" : "#f8faff",
+          transition:"all 0.15s", position:"relative"
+        }}
+      >
+        {uploading && (
+          <div style={{ position:"absolute", inset:0, background:"rgba(255,255,255,0.8)", display:"flex", alignItems:"center", justifyContent:"center", borderRadius:"10px", fontSize:"13px", fontWeight:"600", color:T.blue }}>
+            Uploading…
+          </div>
+        )}
+        {loading ? (
+          <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>Loading…</div>
+        ) : !currentFolder ? (
+          // Root — show folders
+          folders.length === 0 ? (
+            <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>
+              No folders yet.{!isGuest && " Click \"+ New Folder\" to create one (e.g. Paystubs, T4s)."}
+            </div>
+          ) : (
+            <div style={{ display:"flex", flexWrap:"wrap", gap:"10px" }}>
+              {folders.map(folder => (
+                <div key={folder} onClick={() => setCurrentFolder(folder)} style={{ display:"flex", alignItems:"center", gap:"8px", padding:"10px 16px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"8px", cursor:"pointer", fontWeight:"600", fontSize:"12px", color:T.text, transition:"all 0.15s" }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor = T.blue}
+                  onMouseLeave={e => e.currentTarget.style.borderColor = "#e2e8f0"}>
+                  {folderIcon} {folder}
+                </div>
+              ))}
+            </div>
+          )
+        ) : (
+          // Inside a folder — show files
+          <div>
+            {files.length === 0 ? (
+              <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>
+                No files yet.{!isGuest && " Drag & drop files here or click \"↑ Upload File\"."}
+              </div>
+            ) : (
+              <div style={{ display:"flex", flexDirection:"column", gap:"6px" }}>
+                {files.map(file => (
+                  <div key={file.name} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"8px 12px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"7px" }}>
+                    <div style={{ display:"flex", alignItems:"center", gap:"8px", flex:1, minWidth:0 }}>
+                      <span style={{ fontSize:"16px" }}>{fileIcon(file.name)}</span>
+                      <span style={{ fontSize:"12px", fontWeight:"500", color:T.text, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{file.name}</span>
+                      <span style={{ fontSize:"10px", color:T.textMute, flexShrink:0 }}>
+                        {file.metadata?.size ? `${(file.metadata.size / 1024).toFixed(0)} KB` : ""}
+                      </span>
+                    </div>
+                    <div style={{ display:"flex", gap:"6px", flexShrink:0 }}>
+                      <button style={{ ...S.bsm(), fontSize:"10px" }} onClick={() => downloadFile(file.name)}>View</button>
+                      {!isGuest && <button style={{ ...S.bd, fontSize:"10px", padding:"3px 8px" }} onClick={() => deleteFile(file.name)}>✕</button>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {!isGuest && (
+              <div style={{ textAlign:"center", color:T.textMute, fontSize:"11px", marginTop:"10px" }}>
+                ↑ Drop files anywhere in this area to upload
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── PAYROLL PDF SPLITTER ─────────────────────────────────────────────────────
+function PayrollSplitter({ guards, addLog, isGuest }) {
+  const [dragOver, setDragOver] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [results, setResults] = useState(null); // [{ page, name, matchedGuard, status }]
+  const [progress, setProgress] = useState("");
+  const fileInputRef = useRef(null);
+
+  async function processPdf(file) {
+    setProcessing(true); setResults(null); setProgress("Reading PDF…");
+    try {
+      const { numPages, pageNames } = await extractNamesFromPdf(file);
+      setProgress(`Found ${numPages} pages. Matching employees…`);
+      const arrayBuffer = await file.arrayBuffer();
+      const matched = [], unmatched = [];
+      const rows = [];
+      for (const { page, name } of pageNames) {
+        const guard = guards.find(g => fuzzyMatchName(name, g.name));
+        rows.push({ page, name, matchedGuard: guard || null, status: guard ? "matched" : "unmatched" });
+        if (guard) matched.push({ page, name, guard });
+        else unmatched.push({ page, name });
+      }
+      setResults(rows);
+      if (unmatched.length === 0) {
+        setProgress(`All ${numPages} pages matched! Click "Upload All" to file them.`);
+      } else {
+        setProgress(`${matched.length} matched, ${unmatched.length} unmatched. Review below.`);
+      }
+    } catch (err) {
+      setProgress("Error reading PDF: " + err.message);
+    }
+    setProcessing(false);
+  }
+
+  async function uploadAll(file, payPeriod) {
+    if (!results) return;
+    setProcessing(true);
+    const arrayBuffer = await file.arrayBuffer();
+    let count = 0;
+    for (const row of results.filter(r => r.status === "matched")) {
+      setProgress(`Uploading page ${row.page} → ${row.matchedGuard.name}…`);
+      const blob = await extractPageAsPdf(arrayBuffer, row.page);
+      const fileName = `${payPeriod || "paystub"}_p${row.page}.png`;
+      // Ensure Paystubs folder exists
+      const keepPath = `${row.matchedGuard.id}/Paystubs/.keep`;
+      await supabase.storage.from(BUCKET).upload(keepPath, new Blob([""], { type:"text/plain" }), { upsert:true });
+      const filePath = `${row.matchedGuard.id}/Paystubs/${fileName}`;
+      const { error } = await supabase.storage.from(BUCKET).upload(filePath, blob, { upsert: true });
+      if (!error) count++;
+    }
+    setProgress(`Done! ${count} paystub${count !== 1 ? "s" : ""} filed.`);
+    addLog("Created", "Documents", `Auto-sorted ${count} paystubs from ${file.name}`);
+    setProcessing(false);
+  }
+
+  const [uploadFile, setUploadFile] = useState(null);
+  const [payPeriod, setPayPeriod] = useState("");
+
+  async function handleFile(file) {
+    if (!file || !file.name.toLowerCase().endsWith(".pdf")) {
+      alert("Please drop a PDF file."); return;
+    }
+    setUploadFile(file);
+    // Auto-detect pay period from filename
+    const match = file.name.match(/(\w+_\d+_-_\w+_\d+)/i);
+    setPayPeriod(match?.[1] || file.name.replace(".pdf","").replace(/\s/g,"_"));
+    await processPdf(file);
+  }
+
+  return (
+    <div style={S.card}>
+      <div style={S.ct}>📤 Payroll PDF Auto-Sort</div>
+      <div style={{ fontSize:"12px", color:T.textMute, marginBottom:"14px" }}>
+        Drop your combined payroll PDF here. It will be split by employee and filed into each employee's <strong>Paystubs</strong> folder automatically.
+      </div>
+
+      {/* Drop zone */}
+      <div
+        onDrop={e => { e.preventDefault(); setDragOver(false); if (!isGuest) handleFile(e.dataTransfer.files[0]); }}
+        onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+        onDragLeave={() => setDragOver(false)}
+        onClick={() => !isGuest && fileInputRef.current?.click()}
+        style={{ border:`2px dashed ${dragOver ? T.blue : "#cbd5e1"}`, borderRadius:"12px", padding:"32px", textAlign:"center", background:dragOver?"#eff6ff":"#f8faff", cursor:isGuest?"default":"pointer", transition:"all 0.15s", marginBottom:"14px" }}
+      >
+        <div style={{ fontSize:"32px", marginBottom:"8px" }}>📄</div>
+        <div style={{ fontSize:"13px", fontWeight:"600", color:T.text, marginBottom:"4px" }}>
+          {processing ? progress : "Drop payroll PDF here"}
+        </div>
+        {!processing && <div style={{ fontSize:"11px", color:T.textMute }}>or click to browse — PDF files only</div>}
+        <input ref={fileInputRef} type="file" accept=".pdf" style={{ display:"none" }} onChange={e => handleFile(e.target.files[0])} />
+      </div>
+
+      {progress && !processing && <div style={{ fontSize:"12px", color:T.blue, fontWeight:"600", marginBottom:"10px" }}>ℹ {progress}</div>}
+
+      {/* Results table */}
+      {results && (
+        <div>
+          <div style={{ display:"flex", gap:"10px", alignItems:"flex-end", marginBottom:"12px", flexWrap:"wrap" }}>
+            <div style={{ flex:1 }}>
+              <label style={S.lbl}>Pay Period Label (used in filename)</label>
+              <input style={{ ...S.inp, maxWidth:"280px" }} value={payPeriod} onChange={e => setPayPeriod(e.target.value)} placeholder="e.g. Nov_23_Dec_6_2026"/>
+            </div>
+            <button style={{ ...S.bp, padding:"9px 20px" }} onClick={() => uploadAll(uploadFile, payPeriod)} disabled={processing || results.every(r => r.status !== "matched")}>
+              {processing ? "Uploading…" : `Upload All Matched (${results.filter(r=>r.status==="matched").length})`}
+            </button>
+          </div>
+
+          <table style={S.tbl}>
+            <thead><tr>{["Page","Name on Paystub","Matched Employee","Status"].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+            <tbody>
+              {results.map(r => (
+                <tr key={r.page} style={{ background: r.status==="matched" ? "#f0fdf4" : "#fef2f2" }}>
+                  <td style={S.td}>{r.page}</td>
+                  <td style={S.td}><strong>{r.name}</strong></td>
+                  <td style={S.td}>{r.matchedGuard ? <span style={{ color:T.green, fontWeight:"600" }}>{r.matchedGuard.name}</span> : <span style={{ color:T.red }}>No match found</span>}</td>
+                  <td style={S.td}>
+                    <span style={S.pill(r.status==="matched"?"#10b981":"#ef4444")}>
+                      {r.status==="matched" ? "✓ Matched" : "⚠ Unmatched"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {results.some(r => r.status==="unmatched") && (
+            <div style={{ marginTop:"10px", fontSize:"11px", color:T.red }}>
+              ⚠ Unmatched pages: check that the employee name in the PDF matches the name in your Employee Roster exactly, then re-process.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Employees({ guards, setGuards, addLog, isGuest }) {
   const blank = { name:"",badge:"",phone:"",email:"",sin:"",dob:"",address:"",startDate:"",endDate:"",wage:"",status:"Active",notes:"" };
   const [form, setForm] = useState(blank); const [editing, setEditing] = useState(null);
   const [search, setSearch] = useState(""); const [exp, setExp] = useState(null);
+  const [expTab, setExpTab] = useState({}); // guardId -> "info" | "docs"
   const [confirmEl, ask] = useConfirm();
   const [saved, setSaved] = useState(false);
   const [cancelled, setCancelled] = useState(false);
@@ -586,6 +1064,9 @@ function Employees({ guards, setGuards, addLog, isGuest }) {
       {/* ── MASS WAGE UPDATE ── */}
       {!isGuest && <MassWageUpdate guards={guards} setGuards={setGuards} ask={ask} />}
 
+      {/* ── PAYROLL PDF SPLITTER ── */}
+      {!isGuest && <PayrollSplitter guards={guards} addLog={addLog} isGuest={isGuest} />}
+
       <div style={S.card}>
         <F style={{ justifyContent:"space-between", marginBottom:"10px" }}>
           <div style={S.ct}>Employee Roster</div>
@@ -606,7 +1087,32 @@ function Employees({ guards, setGuards, addLog, isGuest }) {
                     <td style={S.td}><span style={S.pill(g.status==="Active"?"#10b981":g.status==="On-Call"?"#0050ff":g.status==="Private Investigator"?"#7b61ff":g.status==="On Leave"?"#f59e0b":g.status==="Terminated"?"#e53e3e":"#6b7280")}>{g.status==="Private Investigator"?"PI":g.status}</span></td>
                     <td style={S.td}>{!isGuest && <F><button style={S.bsm()} onClick={()=>edit(g)}>Edit</button><button style={S.bd} onClick={()=>del(g.id)}>✕</button></F>}</td>
                   </tr>
-                  {exp===g.id && <tr><td colSpan={8} style={{ ...S.td, background:"#f8faff" }}><F style={{ fontSize:"10px", color:"#475569" }}>{[["Email",g.email],["SIN",g.sin],["Address",g.address],["Notes",g.notes]].map(([l,v])=><span key={l}><span style={{ color:"#94a3b8" }}>{l}: </span>{v||"—"}</span>)}</F></td></tr>}
+                  {exp===g.id && (
+                    <tr>
+                      <td colSpan={8} style={{ ...S.td, background:"#f0f4ff", padding:"0" }}>
+                        {/* Tab bar */}
+                        <div style={{ display:"flex", borderBottom:"1px solid #e2e8f0", background:"#f8faff" }}>
+                          {[["info","👤 Info"],["docs","📁 Documents"]].map(([t,label]) => (
+                            <button key={t} onClick={() => setExpTab(p=>({...p,[g.id]:t}))}
+                              style={{ padding:"10px 18px", fontSize:"12px", fontWeight:"600", border:"none", borderBottom: (expTab[g.id]||"info")===t ? `2px solid ${T.blue}` : "2px solid transparent", background:"transparent", color:(expTab[g.id]||"info")===t ? T.blue : T.textSub, cursor:"pointer" }}>
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                        <div style={{ padding:"14px 16px" }}>
+                          {(expTab[g.id]||"info") === "info" ? (
+                            <div style={{ display:"flex", flexWrap:"wrap", gap:"16px", fontSize:"12px", color:"#475569" }}>
+                              {[["Email",g.email],["SIN / ID",g.sin],["Address",g.address],["Notes",g.notes]].map(([l,v])=>(
+                                <span key={l}><span style={{ color:"#94a3b8", fontWeight:"600" }}>{l}: </span>{v||"—"}</span>
+                              ))}
+                            </div>
+                          ) : (
+                            <EmployeeDocVault guard={g} isGuest={isGuest} addLog={addLog} />
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                 </Fragment>
               ))}
             </tbody>
@@ -4574,7 +5080,103 @@ if (!document.getElementById("so-mobile-css")) {
   document.head.appendChild(st);
 }
 
+// ── EMPLOYEE PORTAL (read-only shareable view) ───────────────────────────────
+function EmployeePortal({ token }) {
+  const [guard, setGuard] = useState(null);
+  const [folders, setFolders] = useState([]);
+  const [currentFolder, setCurrentFolder] = useState(null);
+  const [files, setFiles] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    (async () => {
+      const guards = await load(K.g);
+      if (!guards) { setError("Portal not found."); setLoading(false); return; }
+      let foundGuard = null;
+      for (const g of guards) {
+        const shareData = await load(`share_${g.id}`);
+        if (shareData?.token === token) { foundGuard = g; break; }
+      }
+      if (!foundGuard) { setError("This link is invalid or has expired."); setLoading(false); return; }
+      setGuard(foundGuard);
+      const { data } = await supabase.storage.from(BUCKET).list(foundGuard.id, { limit: 200 });
+      if (data) setFolders(data.filter(i => !i.metadata).map(d => d.name));
+      setLoading(false);
+    })();
+  }, [token]);
+
+  async function loadFolder(folder) {
+    setCurrentFolder(folder);
+    const { data } = await supabase.storage.from(BUCKET).list(`${guard.id}/${folder}`, { limit: 500 });
+    setFiles((data||[]).filter(i => i.metadata));
+  }
+
+  async function viewFile(fileName) {
+    const path = `${guard.id}/${currentFolder}/${fileName}`;
+    const { data } = await supabase.storage.from(BUCKET).createSignedUrl(path, 120);
+    if (data?.signedUrl) window.open(data.signedUrl, "_blank");
+  }
+
+  if (loading) return <div style={{ display:"flex", alignItems:"center", justifyContent:"center", height:"100vh", fontFamily:"Inter,sans-serif", color:"#64748b", fontSize:"15px" }}>Loading your documents…</div>;
+  if (error) return <div style={{ display:"flex", alignItems:"center", justifyContent:"center", height:"100vh", fontFamily:"Inter,sans-serif", color:"#ef4444", fontSize:"15px" }}>{error}</div>;
+
+  return (
+    <div style={{ fontFamily:"Inter,sans-serif", maxWidth:"700px", margin:"0 auto", padding:"32px 16px", minHeight:"100vh" }}>
+      <div style={{ marginBottom:"24px" }}>
+        <div style={{ fontSize:"22px", fontWeight:"800", color:"#1e293b", marginBottom:"4px" }}>📁 My Documents</div>
+        <div style={{ fontSize:"14px", color:"#64748b" }}>{guard.name} · Magic Shield Security Corporation</div>
+      </div>
+      {currentFolder ? (
+        <div>
+          <button onClick={() => { setCurrentFolder(null); setFiles([]); }} style={{ background:"none", border:"1px solid #e2e8f0", borderRadius:"8px", padding:"8px 16px", fontSize:"12px", cursor:"pointer", marginBottom:"16px", color:"#475569" }}>← Back to folders</button>
+          <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"12px" }}>📁 {currentFolder}</div>
+          {files.length === 0 ? <div style={{ color:"#94a3b8", fontSize:"13px" }}>No files in this folder yet.</div> : (
+            <div style={{ display:"flex", flexDirection:"column", gap:"8px" }}>
+              {files.map(f => (
+                <div key={f.name} onClick={() => viewFile(f.name)}
+                  style={{ display:"flex", alignItems:"center", gap:"12px", padding:"12px 16px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"10px", cursor:"pointer" }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor="#3b82f6"}
+                  onMouseLeave={e => e.currentTarget.style.borderColor="#e2e8f0"}>
+                  <span style={{ fontSize:"20px" }}>📄</span>
+                  <span style={{ fontSize:"13px", fontWeight:"500", color:"#1e293b", flex:1 }}>{f.name}</span>
+                  <span style={{ fontSize:"11px", color:"#94a3b8" }}>Tap to view →</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div>
+          <div style={{ fontSize:"13px", color:"#64748b", marginBottom:"16px" }}>Select a folder to view your files.</div>
+          {folders.length === 0 ? <div style={{ color:"#94a3b8", fontSize:"13px" }}>No folders available yet.</div> : (
+            <div style={{ display:"flex", flexWrap:"wrap", gap:"12px" }}>
+              {folders.map(folder => (
+                <div key={folder} onClick={() => loadFolder(folder)}
+                  style={{ display:"flex", alignItems:"center", gap:"10px", padding:"16px 20px", background:"#fff", border:"1px solid #e2e8f0", borderRadius:"12px", cursor:"pointer", fontWeight:"600", fontSize:"14px", color:"#1e293b", minWidth:"140px" }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor="#3b82f6"}
+                  onMouseLeave={e => e.currentTarget.style.borderColor="#e2e8f0"}>
+                  📁 {folder}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      <div style={{ marginTop:"40px", fontSize:"11px", color:"#cbd5e1", textAlign:"center" }}>Powered by SecureOps · Magic Shield Security Corporation</div>
+    </div>
+  );
+}
+
 export default function App() {
+  // Detect employee portal link (#portal/TOKEN)
+  const portalToken = (() => {
+    const hash = window.location.hash;
+    if (hash.startsWith("#portal/")) return hash.slice(8);
+    return null;
+  })();
+  if (portalToken) return <EmployeePortal token={portalToken} />;
+
   const [role, setRole] = useState(null);
   const [tab, setTab] = useState("home");
   const [guards, setGuards] = useState([]);
