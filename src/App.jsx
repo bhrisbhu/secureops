@@ -727,6 +727,13 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     const tokenToUse = existing?.token || token;
     if (!existing?.token) {
       await save(`share_${guard.id}`, { token: tokenToUse, guardId: guard.id, guardName: guard.name, createdAt: new Date().toISOString() });
+      // Also write a public portal manifest in Storage so unauthenticated portal links can resolve
+      const manifest = JSON.stringify({ guardId: guard.id, guardName: guard.name });
+      await supabase.storage.from(BUCKET).upload(
+        `_portals/${tokenToUse}.json`,
+        new Blob([manifest], { type: "application/json" }),
+        { upsert: true }
+      );
     }
     const url = `${window.location.origin}${window.location.pathname}#portal/${tokenToUse}`;
     const firstName = guard.name.split(" ")[0];
@@ -772,6 +779,25 @@ Magic Shield Security Corporation`
       {toast && (
         <div style={{ position:"fixed", bottom:"28px", right:"28px", background:toast.color, color:"#fff", padding:"12px 20px", borderRadius:"10px", fontSize:"13px", fontWeight:"600", boxShadow:"0 4px 20px rgba(0,0,0,0.15)", zIndex:999 }}>
           {toast.msg}
+        </div>
+      )}
+
+      {/* Confirm delete dialog — rendered at top level so position:fixed works correctly */}
+      {confirmDelete && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:2000 }}>
+          <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+            <div style={{ fontSize:"20px", marginBottom:"10px" }}>🗑</div>
+            <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>
+              {confirmDelete.folderName
+                ? `Delete folder "${confirmDelete.folderName}" and all its contents?`
+                : `Delete ${confirmDelete.names.length} file${confirmDelete.names.length > 1 ? "s" : ""}?`}
+            </div>
+            <div style={{ fontSize:"12px", color:T.textSub, marginBottom:"20px" }}>This cannot be undone.</div>
+            <div style={{ display:"flex", gap:"10px", justifyContent:"flex-end" }}>
+              <button style={{ ...S.bo, fontSize:"12px" }} onClick={() => setConfirmDelete(null)}>Cancel</button>
+              <button style={{ ...S.bd, fontSize:"12px", padding:"8px 20px" }} onClick={confirmDoDelete}>Delete</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -848,25 +874,6 @@ Magic Shield Security Corporation`
           <div style={{ textAlign:"center", color:T.textMute, fontSize:"12px", padding:"20px" }}>Loading…</div>
         ) : (
           <div>
-            {/* Confirm delete dialog */}
-            {confirmDelete && (
-              <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:1000 }}>
-                <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
-                  <div style={{ fontSize:"20px", marginBottom:"10px" }}>🗑</div>
-                  <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>
-                    {confirmDelete.folderName
-                      ? `Delete folder "${confirmDelete.folderName}" and all its contents?`
-                      : `Delete ${confirmDelete.names.length} file${confirmDelete.names.length > 1 ? "s" : ""}?`}
-                  </div>
-                  <div style={{ fontSize:"12px", color:T.textSub, marginBottom:"20px" }}>This cannot be undone.</div>
-                  <div style={{ display:"flex", gap:"10px", justifyContent:"flex-end" }}>
-                    <button style={{ ...S.bo, fontSize:"12px" }} onClick={() => setConfirmDelete(null)}>Cancel</button>
-                    <button style={{ ...S.bd, fontSize:"12px", padding:"8px 20px" }} onClick={confirmDoDelete}>Delete</button>
-                  </div>
-                </div>
-              </div>
-            )}
-
             {/* Sub-folders */}
             {subFolders.length > 0 && (
               <div style={{ display:"flex", flexWrap:"wrap", gap:"8px", marginBottom:"10px" }}>
@@ -5271,17 +5278,17 @@ function EmployeePortal({ token }) {
 
   useEffect(() => {
     (async () => {
-      const guards = await load(K.g);
-      if (!guards) { setError("Portal not found."); setLoading(false); return; }
-      let foundGuard = null;
-      for (const g of guards) {
-        const shareData = await load(`share_${g.id}`);
-        if (shareData?.token === token) { foundGuard = g; break; }
-      }
-      if (!foundGuard) { setError("This link is invalid or has expired."); setLoading(false); return; }
+      // Read the portal manifest from Storage — works without auth
+      const { data: manifestBlob, error: manifestErr } = await supabase.storage
+        .from(BUCKET)
+        .download(`_portals/${token}.json`);
+      if (manifestErr || !manifestBlob) { setError("This link is invalid or has expired."); setLoading(false); return; }
+      let manifest;
+      try { manifest = JSON.parse(await manifestBlob.text()); } catch { setError("Portal not found."); setLoading(false); return; }
+      const foundGuard = { id: manifest.guardId, name: manifest.guardName };
       setGuard(foundGuard);
       const { data } = await supabase.storage.from(BUCKET).list(foundGuard.id, { limit: 200 });
-      if (data) setFolders(data.filter(i => !i.metadata).map(d => d.name));
+      if (data) setFolders(data.filter(i => !i.metadata && i.name !== "_portals").map(d => d.name));
       setLoading(false);
     })();
   }, [token]);
