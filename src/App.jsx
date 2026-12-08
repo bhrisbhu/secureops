@@ -678,18 +678,27 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     setConfirmDelete(null);
 
     if (folderName) {
-      // Delete entire subfolder: list all files inside (including .keep), then remove them all
+      // Recursively collect ALL file paths under this folder (handles nested sub-folders)
       const folderPath = currentFolder ? `${guard.id}/${currentFolder}/${folderName}` : `${guard.id}/${folderName}`;
-      const { data: items } = await supabase.storage.from(BUCKET).list(folderPath, { limit: 500 });
-      const allPaths = (items || []).map(i => `${folderPath}/${i.name}`);
-      // Also include the .keep at this folder's own level in the parent if it exists
+      async function collectAllPaths(prefix) {
+        const { data } = await supabase.storage.from(BUCKET).list(prefix, { limit: 500 });
+        if (!data) return [];
+        const filePaths = data.filter(i => i.metadata).map(i => `${prefix}/${i.name}`);
+        const subPaths = data.filter(i => !i.metadata);
+        const nested = await Promise.all(subPaths.map(s => collectAllPaths(`${prefix}/${s.name}`)));
+        return [...filePaths, ...nested.flat()];
+      }
+      const allPaths = await collectAllPaths(folderPath);
       if (allPaths.length > 0) {
-        const { error } = await supabase.storage.from(BUCKET).remove(allPaths);
-        if (error) { showToast("Delete failed: " + error.message, T.red); return; }
+        // Remove in batches of 100 (Supabase limit)
+        for (let i = 0; i < allPaths.length; i += 100) {
+          const { error } = await supabase.storage.from(BUCKET).remove(allPaths.slice(i, i + 100));
+          if (error) { showToast("Delete failed: " + error.message, T.red); return; }
+        }
       }
       addLog("Deleted", "Documents", `Deleted folder "${folderName}" and ${allPaths.length} file(s) from ${guard.name}`);
-      showToast(`Folder "${folderName}" deleted`);
-      await new Promise(r => setTimeout(r, 400)); // brief pause so Storage reflects the change
+      showToast(`Folder "${folderName}" deleted (${allPaths.length} file${allPaths.length !== 1 ? "s" : ""} removed)`);
+      await new Promise(r => setTimeout(r, 500));
       listPath(currentFolder);
       return;
     }
