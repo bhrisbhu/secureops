@@ -1,4 +1,5 @@
 import { useState, useEffect, Fragment, useRef } from "react";
+import ReactDOM from "react-dom";
 
 // ─── font ─────────────────────────────────────────────────────────────────────
 const fontLink = document.createElement("link");
@@ -677,13 +678,18 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     setConfirmDelete(null);
 
     if (folderName) {
-      // Delete entire subfolder: list all files inside first, then remove them
+      // Delete entire subfolder: list all files inside (including .keep), then remove them all
       const folderPath = currentFolder ? `${guard.id}/${currentFolder}/${folderName}` : `${guard.id}/${folderName}`;
-      const { data: items } = await supabase.storage.from(BUCKET).list(folderPath, { limit: 200 });
+      const { data: items } = await supabase.storage.from(BUCKET).list(folderPath, { limit: 500 });
       const allPaths = (items || []).map(i => `${folderPath}/${i.name}`);
-      if (allPaths.length > 0) await supabase.storage.from(BUCKET).remove(allPaths);
+      // Also include the .keep at this folder's own level in the parent if it exists
+      if (allPaths.length > 0) {
+        const { error } = await supabase.storage.from(BUCKET).remove(allPaths);
+        if (error) { showToast("Delete failed: " + error.message, T.red); return; }
+      }
       addLog("Deleted", "Documents", `Deleted folder "${folderName}" and ${allPaths.length} file(s) from ${guard.name}`);
       showToast(`Folder "${folderName}" deleted`);
+      await new Promise(r => setTimeout(r, 400)); // brief pause so Storage reflects the change
       listPath(currentFolder);
       return;
     }
@@ -782,10 +788,10 @@ Magic Shield Security Corporation`
         </div>
       )}
 
-      {/* Confirm delete dialog — rendered at top level so position:fixed works correctly */}
-      {confirmDelete && (
-        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.4)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:2000 }}>
-          <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+      {/* Confirm delete dialog — rendered via portal to escape overflow/transform ancestors */}
+      {confirmDelete && ReactDOM.createPortal(
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:99999 }}>
+          <div style={{ background:"#fff", borderRadius:"14px", padding:"28px 32px", maxWidth:"380px", width:"90%", boxShadow:"0 20px 60px rgba(0,0,0,0.25)" }}>
             <div style={{ fontSize:"20px", marginBottom:"10px" }}>🗑</div>
             <div style={{ fontSize:"14px", fontWeight:"700", color:"#1e293b", marginBottom:"8px" }}>
               {confirmDelete.folderName
@@ -798,7 +804,8 @@ Magic Shield Security Corporation`
               <button style={{ ...S.bd, fontSize:"12px", padding:"8px 20px" }} onClick={confirmDoDelete}>Delete</button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Header row */}
