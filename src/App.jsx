@@ -971,6 +971,43 @@ Magic Shield Security Corporation`
   );
 }
 
+// ── MASS EMAIL GUARDS ────────────────────────────────────────────────────────
+function MassEmailGuards({ guards }) {
+  const FROM = "helpdesk@magicshield.ca";
+  const activeGuards = guards.filter(g => (g.status === "Active" || g.status === "On-Call") && g.email);
+  const noEmail = guards.filter(g => (g.status === "Active" || g.status === "On-Call") && !g.email);
+
+  function openGmail() {
+    const bcc = activeGuards.map(g => g.email).join(",");
+    const to = encodeURIComponent(FROM);
+    const su = encodeURIComponent("");
+    const url = `https://mail.google.com/mail/?view=cm&fs=1&to=${to}&bcc=${encodeURIComponent(bcc)}&su=${su}`;
+    window.open(url, "_blank");
+  }
+
+  return (
+    <div style={S.card}>
+      <div style={S.ct}>📢 Mass Email — Active & On-Call Guards</div>
+      <div style={{ fontSize:"12px", color:T.textMute, marginBottom:"14px" }}>
+        Opens a Gmail compose window addressed to <strong>{FROM}</strong> with all active and on-call guards BCC'd. You write and send the message from there.
+      </div>
+      {noEmail.length > 0 && (
+        <div style={{ fontSize:"11px", color:"#f59e0b", marginBottom:"12px", background:"#fffbeb", border:"1px solid #fde68a", borderRadius:"8px", padding:"8px 12px" }}>
+          ⚠ {noEmail.length} guard{noEmail.length > 1 ? "s" : ""} have no email on file and will be excluded: {noEmail.map(g => g.name).join(", ")}
+        </div>
+      )}
+      <div style={{ display:"flex", alignItems:"center", gap:"14px", flexWrap:"wrap" }}>
+        <button style={{ ...S.bsm("#8b5cf6"), fontSize:"13px", padding:"10px 22px" }} onClick={openGmail} disabled={activeGuards.length === 0}>
+          ✉ Compose Mass Email ({activeGuards.length} recipient{activeGuards.length !== 1 ? "s" : ""})
+        </button>
+        <div style={{ fontSize:"11px", color:T.textMute }}>
+          From: {FROM} · BCC: {activeGuards.length} guard{activeGuards.length !== 1 ? "s" : ""}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── PAYROLL PDF SPLITTER ─────────────────────────────────────────────────────
 function PayrollSplitter({ guards, addLog, isGuest }) {
   const [dragOver, setDragOver] = useState(false);
@@ -1261,6 +1298,9 @@ function Employees({ guards, setGuards, addLog, isGuest }) {
 
       {/* ── PAYROLL PDF SPLITTER ── */}
       {!isGuest && <PayrollSplitter guards={guards} addLog={addLog} isGuest={isGuest} />}
+
+      {/* ── MASS EMAIL ── */}
+      {!isGuest && <MassEmailGuards guards={guards} />}
 
       <div style={S.card}>
         <F style={{ justifyContent:"space-between", marginBottom:"10px" }}>
