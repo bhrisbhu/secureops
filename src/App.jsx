@@ -3777,8 +3777,21 @@ function Invoices({ locs, addLog, isGuest, settings={} }) {
   useEffect(() => {
     (async () => {
       const [d, c] = await Promise.all([load(K.inv), load(K.co)]);
-      if (d) setInvs(d);
       if (c) { setCo(c); setLogoB64(c.logo||""); }
+      if (d) {
+        // Auto-mark overdue: any outstanding/sent invoice whose dueDate is in the past
+        const today = todayStr();
+        let changed = false;
+        const updated = d.map(inv => {
+          if ((inv.status === "outstanding" || inv.status === "sent") && inv.dueDate && inv.dueDate < today) {
+            changed = true;
+            return { ...inv, status: "overdue" };
+          }
+          return inv;
+        });
+        if (changed) { save(K.inv, updated); setInvs(updated); }
+        else setInvs(d);
+      }
       setRdy(true);
     })();
   }, []);
@@ -4652,14 +4665,20 @@ function AppDashboard({ guards, locs, scs, ovs, invs, isGuest, setTab, todos, se
           { label:"Active Sites", value:locs.length, icon:"🏢", onClick:()=>setTab("loc"),
             sub: expiredLocs>0?`${expiredLocs} contract${expiredLocs>1?"s":""} expired`:"All contracts current", subColor:expiredLocs>0?T.red:T.green },
           { label:"Unpaid Invoices", value:outstanding.length+overdue.length, icon:"📄", onClick:()=>setTab("inv"),
-            sub: totalOutstanding>0?`${fmtCAD(totalOutstanding)} outstanding`:"All invoices settled", subColor:overdue.length>0?T.red:T.amber },
+            sub: totalOutstanding>0?`${fmtCAD(totalOutstanding)} outstanding`:"All invoices settled", subColor:overdue.length>0?T.red:T.amber,
+            badge: overdue.length>0 ? `${overdue.length} OVERDUE` : null },
           { label:"On Shift Today", value:todayShifts.length, icon:"⏱", onClick:()=>setTab("cal"),
             sub: todayShifts.length===0?"No shifts today":null, subColor:T.green },
         ];
         return (
           <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:"12px", marginBottom:"20px" }}>
-            {statCards.map(({label,value,icon,onClick,sub,subColor})=>(
-              <div key={label} style={{ ...S.stat, cursor:"pointer" }} onClick={onClick}>
+            {statCards.map(({label,value,icon,onClick,sub,subColor,badge})=>(
+              <div key={label} style={{ ...S.stat, cursor:"pointer", position:"relative" }} onClick={onClick}>
+                {badge && (
+                  <div style={{ position:"absolute", top:"10px", right:"10px", background:T.red, color:"#fff", fontSize:"9px", fontWeight:"800", padding:"3px 7px", borderRadius:"6px", letterSpacing:"0.5px" }}>
+                    {badge}
+                  </div>
+                )}
                 <div style={{ fontSize:"22px", marginBottom:"10px", opacity:0.7 }}>{icon}</div>
                 <div style={{ fontSize:"30px", fontWeight:"800", color:T.text, letterSpacing:"-1.5px", lineHeight:1 }}>{value}</div>
                 <div style={{ fontSize:"12px", color:T.textMute, marginTop:"7px", fontWeight:"500", lineHeight:1.3 }}>{label}</div>
