@@ -604,7 +604,7 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
 
   function showToast(msg, color = T.green) {
     setToast({ msg, color });
-    setTimeout(() => setToast(null), 3000);
+    setTimeout(() => setToast(null), color === T.red ? 9000 : 3000);
   }
 
   // currentFolder is now the full relative path, e.g. "Paystubs" or "Paystubs/2026"
@@ -658,14 +658,29 @@ function EmployeeDocVault({ guard, isGuest, addLog }) {
     if (!targetFolder) { showToast("Please open a folder first, then drop files into it.", T.red); return; }
     setUploading(true);
     let count = 0;
+    const failures = [];
     for (const file of Array.from(fileList)) {
-      const path = `${guard.id}/${targetFolder}/${file.name}`;
-      const { error } = await supabase.storage.from(BUCKET).upload(path, file, { upsert: true });
-      if (!error) count++;
+      // Storage rejects some characters in keys (e.g. [ ] # & , accents) — replace them
+      const dot = file.name.lastIndexOf(".");
+      const base = dot > 0 ? file.name.slice(0, dot) : file.name;
+      const ext  = dot > 0 ? file.name.slice(dot) : "";
+      const safeBase = base.normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9 _().-]/g, "_");
+      const safeName = `${safeBase}${ext}`;
+      const path = `${guard.id}/${targetFolder}/${safeName}`;
+      const { error } = await supabase.storage.from(BUCKET).upload(path, file, {
+        upsert: true,
+        contentType: file.type || (ext.toLowerCase() === ".pdf" ? "application/pdf" : undefined),
+      });
+      if (error) failures.push(`${file.name}: ${error.message}`); else count++;
     }
     setUploading(false);
-    showToast(`${count} file${count !== 1 ? "s" : ""} uploaded`);
-    addLog("Created", "Documents", `Uploaded ${count} file(s) to ${guard.name} / ${targetFolder}`);
+    if (failures.length) {
+      console.error("Upload failures:", failures);
+      showToast(`${count} uploaded, ${failures.length} failed — ${failures[0]}`, T.red);
+    } else {
+      showToast(`${count} file${count !== 1 ? "s" : ""} uploaded`);
+    }
+    if (count > 0) addLog("Created", "Documents", `Uploaded ${count} file(s) to ${guard.name} / ${targetFolder}`);
     listPath(targetFolder);
   }
 
