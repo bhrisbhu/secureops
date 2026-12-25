@@ -1352,7 +1352,7 @@ function Employees({ guards, setGuards, addLog, isGuest }) {
                         <div style={{ padding:"14px 16px" }}>
                           {(expTab[g.id]||"info") === "info" ? (
                             <div style={{ display:"flex", flexWrap:"wrap", gap:"16px", fontSize:"12px", color:"#475569" }}>
-                              {[["Email",g.email],["SIN / ID",g.sin],["Address",g.address],["Notes",g.notes]].map(([l,v])=>(
+                              {[["Email",g.email],["Phone",g.phone],["Date of Birth",g.dob],["SIN / ID",g.sin],["Address",g.address],["Notes",g.notes]].map(([l,v])=>(
                                 <span key={l}><span style={{ color:"#94a3b8", fontWeight:"600" }}>{l}: </span>{v||"—"}</span>
                               ))}
                             </div>
@@ -1781,7 +1781,12 @@ function Calendar({ guards, locs, scs, setScs, ovs, setOvs, addLog, isGuest, set
       alert("Please fill in Employee, Location, Shift times, at least one day, and an Effective From date.");
       return;
     }
-    const u = [...scs, { ...sf, id:uid(), hours:calcH(sf.startTime,sf.endTime), days:sf.days.map(Number) }];
+    const schedHours = calcH(sf.startTime, sf.endTime);
+    if (!(schedHours > 0)) {
+      alert("This schedule has no hours. Please enter a valid Shift Start and Shift End so the hours can be calculated.");
+      return;
+    }
+    const u = [...scs, { ...sf, id:uid(), hours:schedHours, days:sf.days.map(Number) }];
     setScs(u); save(K.sc,u); setSf({ guardId:"",locationId:"",days:[],startTime:"",endTime:"",effectiveFrom:"",effectiveTo:"" });
     setScSaved(true); setTimeout(()=>setScSaved(false), 2500);
     const gn=guards.find(g=>g.id===sf.guardId)?.name||"?";
@@ -1858,6 +1863,12 @@ function Calendar({ guards, locs, scs, setScs, ovs, setOvs, addLog, isGuest, set
     if (!adjG) return;
     if (!adj.absent && !adj.locationId) {
       alert("Please select a location before saving. Hours must be tied to a location for reports to be accurate.");
+      return;
+    }
+    // Every non-absent shift MUST carry hours (regular and/or stat) or it won't appear on reports
+    const regIn = parseFloat(adj.regularHours) || 0, statIn = parseFloat(adj.statHours) || 0;
+    if (!adj.absent && (regIn < 0 || statIn < 0 || (regIn + statIn) <= 0)) {
+      alert("Please enter the number of hours (Regular and/or Stat Holiday) before saving. A shift with no hours will not show on the weekly hours report.");
       return;
     }
     const ds = dStr(yr,mo,sel);
@@ -1973,12 +1984,17 @@ function Calendar({ guards, locs, scs, setScs, ovs, setOvs, addLog, isGuest, set
               </div>
             )}
             <F style={{ marginTop:"16px" }}>
-              <button style={{ ...S.bp, opacity:(!adj.absent && !adj.locationId) ? 0.5 : 1 }} onClick={saveAdj}>{adjAddNew ? "Save New Shift" : "Save Hours"}</button>
+              <button style={{ ...S.bp, opacity:(!adj.absent && (!adj.locationId || !(((parseFloat(adj.regularHours)||0)+(parseFloat(adj.statHours)||0))>0))) ? 0.5 : 1 }} onClick={saveAdj}>{adjAddNew ? "Save New Shift" : "Save Hours"}</button>
               <button style={S.bo} onClick={()=>setAdjG(null)}>Cancel</button>
             </F>
             {!adj.absent && !adj.locationId && (
               <div style={{ marginTop:"8px", fontSize:"11px", color:T.red }}>
                 ⚠ Select a location to enable saving — required for accurate reports.
+              </div>
+            )}
+            {!adj.absent && ((parseFloat(adj.regularHours)||0)+(parseFloat(adj.statHours)||0))<=0 && (
+              <div style={{ marginTop:"8px", fontSize:"11px", color:T.red }}>
+                ⚠ Enter Regular and/or Stat Holiday hours — a shift with no hours won't appear on the hours report.
               </div>
             )}
           </div>
@@ -2114,7 +2130,13 @@ function Calendar({ guards, locs, scs, setScs, ovs, setOvs, addLog, isGuest, set
                                   </div>
                                   <div style={{ display:"flex", gap:"8px", marginTop:"14px" }}>
                                     <button style={S.bp} onClick={()=>{
-                                      const updated = scs.map(s=>s.id===editingSc.id ? {...editingSc} : s);
+                                      if (!editingSc.startTime || !editingSc.endTime || !editingSc.locationId || !editingSc.days.length) {
+                                        alert("Please make sure Location, Shift Start, Shift End and at least one day are filled in.");
+                                        return;
+                                      }
+                                      const h = calcH(editingSc.startTime, editingSc.endTime);
+                                      if (!(h > 0)) { alert("This schedule has no hours. Please enter a valid Shift Start and Shift End."); return; }
+                                      const updated = scs.map(s=>s.id===editingSc.id ? {...editingSc, hours:h} : s);
                                       setScs(updated); save(K.sc, updated);
                                       addLog("Updated","Schedule",`Updated schedule for ${gName(editingSc.guardId)} at ${lName(editingSc.locationId)}`);
                                       setEditingSc(null);
