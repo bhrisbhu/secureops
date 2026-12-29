@@ -3826,8 +3826,9 @@ function Invoices({ locs, addLog, isGuest, onInvsChange, settings={} }) {
           }
           return inv;
         });
-        if (changed) { save(K.inv, updated); setInvs(updated); onInvsChange?.(updated); }
-        else { setInvs(d); onInvsChange?.(d); }
+        // Overdue is worked out for display only — nothing is written to the database on page load,
+        // so loading this page can never overwrite a change (e.g. an invoice marked paid).
+        setInvs(changed ? updated : d); onInvsChange?.(changed ? updated : d);
       }
       setRdy(true);
     })();
