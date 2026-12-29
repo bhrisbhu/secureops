@@ -3786,7 +3786,7 @@ function printInvoiceHTML(inv) {
 }
 
 
-function Invoices({ locs, addLog, isGuest, settings={} }) {
+function Invoices({ locs, addLog, isGuest, onInvsChange, settings={} }) {
   const [invs, setInvs] = useState([]);
   const [rdy, setRdy]   = useState(false);
   const [view, setView] = useState("dashboard");
@@ -3826,14 +3826,24 @@ function Invoices({ locs, addLog, isGuest, settings={} }) {
           }
           return inv;
         });
-        if (changed) { save(K.inv, updated); setInvs(updated); }
-        else setInvs(d);
+        if (changed) { save(K.inv, updated); setInvs(updated); onInvsChange?.(updated); }
+        else { setInvs(d); onInvsChange?.(d); }
       }
       setRdy(true);
     })();
   }, []);
 
-  const saveInvs = u => { setInvs(u); save(K.inv, u); };
+  const saveInvs = async u => {
+    setInvs(u);
+    onInvsChange?.(u); // keep the Dashboard's invoice cache in sync (it used to go stale)
+    try {
+      const res = await save(K.inv, u);
+      if (res && res.error) throw res.error;
+    } catch (e) {
+      console.error("Invoice save failed:", e);
+      alert("⚠ This change could NOT be saved to the database and will revert when you leave the page. Please try again.\n\n" + (e?.message || ""));
+    }
+  };
   const saveCoProfile = () => { const c={...co,logo:logoB64}; setCo(c); save(K.co,c); setCoSaved(true); setTimeout(()=>setCoSaved(false),2000); };
 
   const nextNum = () => {
@@ -3891,7 +3901,7 @@ function Invoices({ locs, addLog, isGuest, settings={} }) {
   }); }
   function setStatus(id, st) {
     const inv=invs.find(x=>x.id===id);
-    saveInvs(invs.map(x=>x.id===id?{...x,status:st}:x));
+    saveInvs(invs.map(x=>x.id===id?{...x,status:st,...(st==="paid"?{paidDate:todayStr()}:{})}:x));
     addLog("Updated","Invoice",`Marked invoice ${inv?.number||""} as ${st}`,`Client: ${inv?.clientName||"—"}`);
   }
 
