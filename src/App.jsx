@@ -3839,6 +3839,13 @@ function Invoices({ locs, addLog, isGuest, onInvsChange, settings={} }) {
     try {
       const res = await save(K.inv, u);
       if (res && res.error) throw res.error;
+      // Verify it really persisted: read it back and compare every invoice's status
+      const back = await load(K.inv);
+      const kb = Math.round(JSON.stringify(u).length / 1024);
+      const bad = !back ? u.length : u.filter(x => back.find(b => b.id === x.id)?.status !== x.status).length;
+      if (bad > 0) {
+        throw new Error(`Saved data did not match after re-reading (${bad} invoice(s) differ). Invoice data size: ${kb} KB. This usually means the database is rejecting or truncating the write — please send this message to Claude.`);
+      }
     } catch (e) {
       console.error("Invoice save failed:", e);
       alert("⚠ This change could NOT be saved to the database and will revert when you leave the page. Please try again.\n\n" + (e?.message || ""));
